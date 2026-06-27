@@ -4,8 +4,8 @@
  *
  * A standalone Node service (built-in modules only, no npm deps) that lets a
  * client text a phone number instead of using Telegram. Inbound texts arrive
- * via Twilio, are processed through the Claude API using the same SOUL.md
- * brain, and replies are sent back over SMS.
+ * via Telnyx, are processed through the Claude API using the same SOUL.md
+ * brain, and replies are sent back over SMS via the Telnyx v2 Messages API.
  *
  * Two components in one service:
  *   1. SMS gateway       — core text-in / text-out messaging.
@@ -39,12 +39,15 @@ const crypto = require('crypto');
 const CFG = {
   port: parseInt(process.env.PORT || '19600', 10),
 
-  twilioSid: process.env.TWILIO_ACCOUNT_SID || '',
-  twilioToken: process.env.TWILIO_AUTH_TOKEN || '',
-  twilioFrom: process.env.TWILIO_PHONE_NUMBER || '',
-  // Optional: validate Twilio request signatures. Off by default so testing
-  // from a phone works before the public URL is finalised.
-  twilioValidate: /^(1|true|yes)$/i.test(process.env.TWILIO_VALIDATE_SIGNATURE || ''),
+  telnyxApiKey: process.env.TELNYX_API_KEY || '',
+  telnyxFrom: process.env.TELNYX_PHONE_NUMBER || '',
+  telnyxProfileId: process.env.TELNYX_MESSAGING_PROFILE_ID || '',
+  // Telnyx Ed25519 public key (base64) for webhook signature verification.
+  // Found in the Telnyx portal under the public key for your account.
+  telnyxPublicKey: process.env.TELNYX_PUBLIC_KEY || '',
+  // Validate webhook signatures. Off by default so testing from a phone works
+  // before the public key is wired in; turn on once TELNYX_PUBLIC_KEY is set.
+  telnyxValidate: /^(1|true|yes)$/i.test(process.env.TELNYX_VALIDATE_SIGNATURE || ''),
   publicBaseUrl: process.env.PUBLIC_BASE_URL || '', // e.g. https://client.thepocketexec.com/sms
 
   anthropicKey: process.env.ANTHROPIC_API_KEY || '',
@@ -128,7 +131,7 @@ function request(urlStr, opts = {}) {
       headers: opts.headers || {},
     };
     const req = lib.request(url, reqOpts, (res) => {
-      // Follow redirects (Twilio media URLs redirect to S3/GCS).
+      // Follow redirects (media/CDN URLs may redirect to object storage).
       const maxRedirects = opts.maxRedirects == null ? 5 : opts.maxRedirects;
       if (
         res.statusCode >= 300 &&
@@ -293,19 +296,16 @@ function clearState(from) {
 }
 
 // ---------------------------------------------------------------------------
-// Twilio: fetch inbound media, send outbound SMS
+// Telnyx: fetch inbound media, send outbound SMS
 // ---------------------------------------------------------------------------
 
-function twilioAuthHeader() {
-  return 'Basic ' + Buffer.from(`${CFG.twilioSid}:${CFG.twilioToken}`).toString('base64');
-}
-
-/** Fetch one MMS media URL → { base64, mediaType }. */
+/**
+ * Fetch one MMS media URL → { base64, mediaType }.
+ * Telnyx media URLs are public CDN links, so no auth header is needed (unlike
+ * Twilio, which required Basic Auth to fetch inbound media).
+ */
 async function fetchMedia(url, contentTypeHint) {
-  const res = await request(url, {
-    headers: { Authorization: twilioAuthHeader() },
-    timeout: 20000,
-  });
+  const res = await request(url, { timeout: 20000 });
   if (res.status >= 400) {
     throw new Error(`media fetch ${res.status} for ${url}`);
   }
@@ -349,35 +349,42 @@ function splitSms(text) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Send an SMS (splitting + part indicators + delay between parts). */
+/**
+ * Send an SMS via the Telnyx v2 Messages API (splitting + part indicators +
+ * delay between parts). Bearer-token auth, JSON body. Delivery receipts arrive
+ * back on the messaging profile's webhook (handled as status events), so no
+ * per-message status callback URL is needed.
+ */
 async function sendSms(to, body) {
-  if (!CFG.twilioSid || !CFG.twilioToken || !CFG.twilioFrom) {
-    errlog('sendSms: Twilio not configured, would send to', to, ':', body);
+  if (!CFG.telnyxApiKey || !CFG.telnyxFrom) {
+    errlog('sendSms: Telnyx not configured, would send to', to, ':', body);
     return;
   }
   const parts = splitSms(body);
-  const url = `https://api.twilio.com/2010-04-01/Accounts/${CFG.twilioSid}/Messages.json`;
+  const url = 'https://api.telnyx.com/v2/messages';
   for (let i = 0; i < parts.length; i++) {
     let text = parts[i];
     if (parts.length > 1) text = `(${i + 1}/${parts.length}) ${text}`;
-    const form = { To: to, From: CFG.twilioFrom, Body: text };
-    if (CFG.publicBaseUrl) {
-      form.StatusCallback = `${CFG.publicBaseUrl.replace(/\/$/, '')}/status`;
-    }
-    const payload = querystring.stringify(form);
+    const payload = JSON.stringify({
+      from: CFG.telnyxFrom,
+      to,
+      text,
+      messaging_profile_id: CFG.telnyxProfileId || undefined,
+    });
     try {
       const res = await requestJson(url, {
         method: 'POST',
         headers: {
-          Authorization: twilioAuthHeader(),
-          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Bearer ${CFG.telnyxApiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
           'Content-Length': Buffer.byteLength(payload),
         },
         body: payload,
         timeout: 20000,
       });
       if (res.status >= 400) {
-        errlog('Twilio send error', res.status, res.text);
+        errlog('Telnyx send error', res.status, res.text);
         await notifyVatche(`SMS send failed to ${to}: HTTP ${res.status} ${res.text}`);
       }
     } catch (e) {
@@ -1112,22 +1119,42 @@ async function processInbound(from, body, media) {
 }
 
 // ---------------------------------------------------------------------------
-// Twilio signature validation (optional)
+// Telnyx webhook signature validation (Ed25519, optional)
 // ---------------------------------------------------------------------------
 
-function validateTwilioSignature(fullUrl, params, signature) {
-  if (!signature) return false;
-  // Twilio scheme: concat URL + sorted key/value pairs, HMAC-SHA1 with token.
-  const sortedKeys = Object.keys(params).sort();
-  let data = fullUrl;
-  for (const k of sortedKeys) data += k + params[k];
-  const expected = crypto
-    .createHmac('sha1', CFG.twilioToken)
-    .update(Buffer.from(data, 'utf8'))
-    .digest('base64');
+// Max allowed age of a webhook (seconds) to blunt replay attacks.
+const TELNYX_TOLERANCE_SECONDS = 15 * 60;
+
+/** Build an Ed25519 public-key object from Telnyx's base64 raw 32-byte key. */
+function telnyxPublicKeyObject() {
+  const raw = Buffer.from(CFG.telnyxPublicKey, 'base64');
+  // Wrap the raw 32-byte key in the fixed SPKI/DER header for Ed25519.
+  const der = Buffer.concat([
+    Buffer.from('302a300506032b6570032100', 'hex'),
+    raw,
+  ]);
+  return crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+}
+
+/**
+ * Verify a Telnyx webhook. Telnyx signs `${timestamp}|${rawBody}` with Ed25519
+ * and sends the base64 signature in `telnyx-signature-ed25519` plus the unix
+ * `telnyx-timestamp` header.
+ */
+function validateTelnyxSignature(rawBody, signatureB64, timestamp) {
+  if (!signatureB64 || !timestamp || !CFG.telnyxPublicKey) return false;
+  // Replay guard.
+  const ts = parseInt(timestamp, 10);
+  if (!ts || Math.abs(Date.now() / 1000 - ts) > TELNYX_TOLERANCE_SECONDS) {
+    errlog('Telnyx signature: timestamp outside tolerance');
+    return false;
+  }
   try {
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+    const signed = Buffer.from(`${timestamp}|${rawBody}`, 'utf8');
+    const sig = Buffer.from(signatureB64, 'base64');
+    return crypto.verify(null, signed, telnyxPublicKeyObject(), sig);
   } catch (e) {
+    errlog('Telnyx signature verify error:', e.message);
     return false;
   }
 }
@@ -1145,29 +1172,47 @@ function readBody(req) {
   });
 }
 
-const TWIML_EMPTY = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>';
-
-async function handleSmsWebhook(req, res, params, rawUrl) {
-  // Optional signature check.
-  if (CFG.twilioValidate) {
-    const sig = req.headers['x-twilio-signature'];
-    const fullUrl = (CFG.publicBaseUrl
-      ? CFG.publicBaseUrl.replace(/\/$/, '')
-      : '') + '/sms';
-    if (!validateTwilioSignature(fullUrl, params, sig)) {
-      errlog('Twilio signature validation failed');
+/**
+ * Single Telnyx webhook entry point. Telnyx posts ALL message events (inbound
+ * and delivery receipts) as JSON to one URL, differentiated by data.event_type:
+ *   - "message.received"             → an inbound SMS/MMS
+ *   - "message.sent"/"message.finalized" → delivery status of an outbound message
+ */
+async function handleTelnyxWebhook(req, res, rawBody) {
+  // Optional Ed25519 signature check (before responding).
+  if (CFG.telnyxValidate) {
+    const sig = req.headers['telnyx-signature-ed25519'];
+    const ts = req.headers['telnyx-timestamp'];
+    if (!validateTelnyxSignature(rawBody, sig, ts)) {
+      errlog('Telnyx signature validation failed');
       res.writeHead(403).end('forbidden');
       return;
     }
   }
 
-  const from = params.From || '';
-  const body = params.Body || '';
-  const numMedia = parseInt(params.NumMedia || '0', 10) || 0;
+  // Ack Telnyx immediately (200) and process async.
+  res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
 
-  // Respond to Twilio immediately (empty TwiML, 200) and process async.
-  res.writeHead(200, { 'Content-Type': 'text/xml' }).end(TWIML_EMPTY);
+  let event;
+  try {
+    event = JSON.parse(rawBody || '{}');
+  } catch (e) {
+    errlog('Telnyx webhook: invalid JSON body');
+    return;
+  }
+  const data = (event && event.data) || {};
+  const eventType = data.event_type || '';
+  const payload = data.payload || {};
 
+  // Delivery status events.
+  if (eventType !== 'message.received') {
+    handleStatusEvent(eventType, payload);
+    return;
+  }
+
+  // Inbound message — Telnyx nests fields under data.payload.
+  const from = (payload.from && payload.from.phone_number) || '';
+  const body = payload.text || '';
   if (!from) return;
 
   // Allowlist gate.
@@ -1182,11 +1227,12 @@ async function handleSmsWebhook(req, res, params, rawUrl) {
     return;
   }
 
-  // Fetch any MMS media.
+  // Fetch any MMS media — Telnyx provides a media array of {url, content_type}.
   const media = [];
-  for (let i = 0; i < numMedia; i++) {
-    const url = params[`MediaUrl${i}`];
-    const ctype = params[`MediaContentType${i}`];
+  const mediaList = Array.isArray(payload.media) ? payload.media : [];
+  for (const m of mediaList) {
+    const url = m && m.url;
+    const ctype = m && m.content_type;
     if (!url) continue;
     if (ctype && !/^image\//i.test(ctype)) continue; // images only for vision
     try {
@@ -1199,14 +1245,18 @@ async function handleSmsWebhook(req, res, params, rawUrl) {
   await processInbound(from, body, media);
 }
 
-function handleStatusWebhook(req, res, params) {
-  res.writeHead(200, { 'Content-Type': 'text/xml' }).end(TWIML_EMPTY);
-  const status = params.MessageStatus || params.SmsStatus || '';
-  const to = params.To || '';
-  const sid = params.MessageSid || params.SmsSid || '';
-  if (/^(failed|undelivered)$/i.test(status)) {
-    errlog(`Delivery ${status} to ${to} (${sid}) err=${params.ErrorCode || ''}`);
-    notifyVatche(`SMS ${status} to ${to} (err ${params.ErrorCode || '?'}, sid ${sid})`);
+/** Handle a Telnyx delivery-status event (message.sent / message.finalized). */
+function handleStatusEvent(eventType, payload) {
+  const recipients = Array.isArray(payload.to) ? payload.to : [];
+  const to = recipients[0] ? recipients[0].phone_number : '';
+  const status = recipients[0] ? recipients[0].status || '' : '';
+  const id = payload.id || '';
+  if (/^(delivery_failed|sending_failed)$/i.test(status)) {
+    const errs = Array.isArray(payload.errors)
+      ? payload.errors.map((e) => `${e.code} ${e.title}`).join('; ')
+      : '';
+    errlog(`Delivery ${status} to ${to} (${id}) ${errs}`);
+    notifyVatche(`SMS ${status} to ${to} (${errs || 'no detail'}, id ${id})`);
   }
 }
 
@@ -1221,17 +1271,14 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && (urlPath === '/sms' || urlPath === '/')) {
+    // Telnyx posts inbound messages and delivery receipts to one webhook URL;
+    // we accept /sms, /status, and / for flexibility and route by event_type.
+    if (
+      req.method === 'POST' &&
+      (urlPath === '/sms' || urlPath === '/status' || urlPath === '/')
+    ) {
       const raw = await readBody(req);
-      const params = querystring.parse(raw);
-      await handleSmsWebhook(req, res, params, req.url);
-      return;
-    }
-
-    if (req.method === 'POST' && urlPath === '/status') {
-      const raw = await readBody(req);
-      const params = querystring.parse(raw);
-      handleStatusWebhook(req, res, params);
+      await handleTelnyxWebhook(req, res, raw);
       return;
     }
 
@@ -1248,7 +1295,8 @@ const server = http.createServer(async (req, res) => {
 
 function startupChecks() {
   const warn = [];
-  if (!CFG.twilioSid || !CFG.twilioToken || !CFG.twilioFrom) warn.push('Twilio creds');
+  if (!CFG.telnyxApiKey || !CFG.telnyxFrom) warn.push('Telnyx creds');
+  if (CFG.telnyxValidate && !CFG.telnyxPublicKey) warn.push('TELNYX_PUBLIC_KEY (validation on)');
   if (!CFG.anthropicKey) warn.push('ANTHROPIC_API_KEY');
   if (!shopifyConfigured()) warn.push('Shopify (listing flow disabled)');
   if (warn.length) errlog('Startup warnings — missing:', warn.join(', '));

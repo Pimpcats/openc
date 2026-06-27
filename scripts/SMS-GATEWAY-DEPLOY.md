@@ -1,7 +1,7 @@
 # SMS Gateway — Deployment Handoff
 
 **Service:** `scripts/sms-gateway.js` — port `19600`, behind Caddy `/sms/*`.
-**What it does:** Clients text a phone number; Twilio webhooks the gateway; the
+**What it does:** Clients text a phone number; Telnyx webhooks the gateway; the
 gateway calls the Claude API directly (same SOUL.md brain, NOT through OpenClaw)
 and replies over SMS. MMS photo + product details → drafts a Shopify product,
 confirms over SMS, then publishes live and tags it `faire`.
@@ -47,9 +47,12 @@ chmod 600 /root/.sms-gateway.env
 
 | Var | Value |
 |-----|-------|
-| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | from Twilio console |
-| `TWILIO_PHONE_NUMBER` | the client's Twilio number, `+1XXXXXXXXXX` |
-| `PUBLIC_BASE_URL` | `https://<client-domain>/sms` (needed for status callbacks + signature check) |
+| `TELNYX_API_KEY` | API V2 key from the Telnyx portal (Auth → API Keys) |
+| `TELNYX_PHONE_NUMBER` | the client's Telnyx number, `+1XXXXXXXXXX` |
+| `TELNYX_MESSAGING_PROFILE_ID` | the messaging profile the number belongs to (UUID) |
+| `TELNYX_PUBLIC_KEY` | Ed25519 public key (base64) for webhook signature verification |
+| `TELNYX_VALIDATE_SIGNATURE` | `false` until the public key is set, then `true` |
+| `PUBLIC_BASE_URL` | `https://<client-domain>/sms` |
 | `ANTHROPIC_API_KEY` | platform key |
 | `CLAUDE_MODEL` | `claude-sonnet-4-6` |
 | `SOUL_PATH` | `/root/.openclaw/workspace/SOUL.md` |
@@ -95,12 +98,21 @@ Auto-restart guard (add to watchdog or crontab):
 */5 * * * * pgrep -f "sms-gateway.js" > /dev/null || /root/pocketexec-platform/scripts/start-sms-gateway.sh
 ```
 
-## 6. Twilio console — point the number's webhooks
+## 6. Telnyx portal — wire the messaging profile
 
-- **A message comes in:** `POST https://<client-domain>/sms/sms`
-- **Status callback:**     `POST https://<client-domain>/sms/sms/status`
+Telnyx delivers **both** inbound messages and delivery receipts to a single
+webhook URL on the **messaging profile** (no separate status URL like Twilio).
 
-(Caddy's `handle_path` strips `/sms`, so the gateway sees `/sms`, `/status`, `/health`.)
+- Messaging profile → **Inbound settings → Webhook URL:** `https://<client-domain>/sms/sms`
+- Webhook API version: **API v2** (JSON `data.payload` format — what the gateway parses).
+- (Optional, recommended) **Failover URL:** leave blank or a second host.
+- Assign the client's phone number to this messaging profile.
+- Copy the account **public key** (Telnyx portal) into `TELNYX_PUBLIC_KEY`, then
+  set `TELNYX_VALIDATE_SIGNATURE=true` and restart the gateway.
+
+(Caddy's `handle_path` strips `/sms`, so the gateway sees `/sms`, `/status`,
+`/health`. The gateway routes inbound vs. delivery-receipt by `event_type`, so
+the single profile webhook URL is all that's needed.)
 
 ## 7. Test checklist
 
@@ -116,7 +128,7 @@ curl https://<client-domain>/sms/health
 6. MMS photo → passed to vision (reply references the image).
 7. Photo + "List this on Shopify, wholesale $45, sizes S-XL, 100% cotton, made in USA"
    → draft confirmation SMS → reply `YES` → product created live, tagged `faire`.
-8. Force a Twilio failure → delivery-failure Telegram ping.
+8. Force a send failure (e.g. invalid number) → delivery-failure Telegram ping.
 
 ---
 
